@@ -10,7 +10,7 @@ The three things that make it different from a generic SCX scheduler:
 
 * **Lock-holder protection** a task that just acquired a futex-based lock is not preempted for a short window and is re-queued slightly ahead of its tier if switched out while holding it
 
-Gen 6 (see the [README](../README.md#12-gen-6-changes)) made the IRQ-wake boost and lock-holder protection actually run; both were dead code before.
+Gen 6 (see the [README](../README.md#12-gen-6-changes)) made the IRQ-wake boost and lock-holder protection actually run; both were dead code before. [Gen 7](../README.md#13-gen-7-changes) keeps a CPU-limited game main thread out of T3 and hands urgent wakeups to one specific CPU.
 
 ---
 
@@ -43,6 +43,7 @@ A few things that keep classification stable:
 * **Overrun demotion** on each full reclassification pass, an 8-bit shift register records whether the sample exceeded 1.5× the tier gate (150µs / 3ms / 12ms). When 4 of the last 8 recorded samples did, the task drops one tier. An average above 24ms with a stable tier forces T3.
 * **Graduated backoff** once a task's tier has been stable for 3 stops, the full reclassification path runs less often (T0: every 1024th stop, T1: every 128th, T2: every 32nd, T3: every 16th). The EWMA still updates every stop.
 * **Frame-cadence cap** a task whose sleep-to-sleep period averages 34ms or less (30 fps or faster) and that is idle for at least 1/8 of each period is held at T2 instead of T3. A game main thread running 10ms of a 16.6ms frame stays T2; compilers and saturated workers still reach T3. From LAVD's `wait_freq` signal.
+* **Producer signal** a thread that wakes other threads of its own process at 30 Hz or faster is held at T2 even if it never sleeps. That covers a CPU-limited game main thread, which by burst length alone looks like a compiler. From LAVD's `wake_freq`.
 * **Post-sleep recovery** when a task wakes after sleeping over 500ms and is queued because no CPU is idle, its average moves halfway toward the midpoint of its current tier (50µs / 1050µs / 5000µs / 8001µs). Prevents a game thread that spent a loading screen at T3 from needing 10+ bursts to recover. Wakeups placed directly on an idle CPU skip this step.
 
 Forked threads are seeded from their own nice value like any other new task, and classification carries across `exec` (sched_ext has no exec hook). The fork-inheritance and exec-reset code that never ran (task storage did not exist yet in `init_task`) was removed in Gen 6.
@@ -134,7 +135,7 @@ On Intel hybrid systems, when the kernel's idle pick is an E-core, the idle path
 
 ### Preemption kick
 
-When a T0 or T1 task is queued while every CPU is busy, a victim CPU in the same LLC is kicked immediately: a CPU running T3 work, else one running T2 work. The task must be allowed to run there, the CPU must not be running a lock holder inside its protection window, and no other enqueue may have claimed it already (an atomic claim bit per CPU, released when the victim switches tasks). Up to Gen 5 the lowest-numbered candidate was always kicked, whether or not the task could run there. T0 and T1 CPUs are never kicked to run another latency-critical task, and T2 or T3 enqueues never kick.
+When a T0 or T1 task wakes while every CPU is busy, one CPU in the same LLC is claimed and the task is inserted into its local queue with `SCX_ENQ_PREEMPT`. Any T0/T1 wakeup may take a CPU running T3 work. An interrupt-woken one with an average burst up to half a quantum may otherwise take a T2 or T1 CPU, but not one running a producer; only T0 tasks and bursts up to a quarter quantum may displace a producer, as a last resort. The displaced task resumes on the same CPU right after. The task must be allowed to run there, the CPU must not be running a lock holder inside its protection window, and no other enqueue may have claimed it. T2 and T3 wakeups never preempt.
 
 ### Slice expiry
 
@@ -159,6 +160,7 @@ Nice is read once, when the scheduler first sees a task. Renicing a running task
 
 ```
 select_cpu
+  ├── same-process wakeup → producer sample; SYNC kept only from a T0 waker
   ├── scx_bpf_select_cpu_dfl() finds an idle CPU → direct dispatch with the task's own slice
   │     (hybrid: if the pick is an E-core, repeat the search from a P-core hint, keep it only if idle)
   └── All busy → IRQ context or ksoftirqd waker? stamp CAKE_FLOW_IRQ_WAKE; return prev_cpu
@@ -169,7 +171,7 @@ enqueue
   ├── IRQ_WAKE → T0 (T3 tasks: T2); waker mailbox → promote to waker tier (floor T1; T3: T2)
   ├── new-flow / lock-boost → deadline advance, capped within the tier
   ├── vtime = now + tier budget - advance → per-LLC DSQ
-  └── T0/T1 → claim and kick an allowed T3 (else T2) CPU in the LLC, skipping fresh lock holders
+  └── T0/T1 → claim an allowed T3 CPU (short tasks: else T2/T1, producers last) and insert into its local queue
 
 dispatch
   ├── prev runnable and due no later than the LLC queue head → keep it running (not after a yield)
@@ -216,9 +218,9 @@ sudo sysctl -qw kernel.bpf_stats_enabled=1 && sleep 10 && sudo bpftool prog show
 * **Victim choice** within a tier, candidates are tried lowest index first.
 * **CPU count** per-CPU arrays hold 64 entries and CPU indices are masked with `& 63`; nothing refuses to load on larger systems.
 * **Build** with clang 21, `bpf_compat.h`'s `__atomic_load_n` path needs `-mcpu=v4`.
-* **Validation** Gen 6 was verified in a QEMU/KVM guest of a 7.2 kernel with a synthetic workload, not yet A/B tested in real games.
+* **Validation** Gen 7 was benchmarked in a QEMU/KVM guest of a 7.3 kernel with a synthetic workload, not yet A/B tested in real games.
 
-The full lists of Gen 5 and Gen 6 changes are in the [README](../README.md#11-gen-5-changes).
+The full lists of Gen 5, 6 and 7 changes are in the [README](../README.md#11-gen-5-changes).
 
 ---
 
@@ -232,7 +234,7 @@ The full lists of Gen 5 and Gen 6 changes are in the [README](../README.md#11-ge
 | IRQ-source wakeup detection | scx_lavd (`lavd_select_cpu`) |
 | Waker tier inheritance | scx_lavd (`lat_cri_waker/wakee`) |
 | Lock-holder detection and protection | scx_lavd (`lock.bpf.c`, `consume_prev()`), bounded by a time window |
-| Frame-cadence cap | scx_lavd (`wait_freq`) |
+| Frame-cadence cap, producer signal | scx_lavd (`wait_freq`, `wake_freq`) |
 | IRQ-context detection via preempt count, distinct and affinity-aware preemption victims | scx_lavd |
 | Burst-since-last-sleep classification | scx_lavd (`acc_runtime`; `max(avg_runtime, acc_runtime)` in `calc_sum_runtime_factor()`) |
 | Per-tier deadline ordering | Original (Gen 5) |

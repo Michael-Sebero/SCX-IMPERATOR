@@ -45,7 +45,6 @@ const volatile bool has_hybrid = false;
  * is guarded by `big_cpu_mask != 0` check — falls back cleanly. */
 const volatile u64 big_cpu_mask = 0;
 
-
 /* audit/G5-8: every global the loader writes through rodata must be
  * const volatile. A plain const global is an LLVM constant, so clang folds
  * reads to the initializer and the loader's value never reaches the code:
@@ -180,20 +179,27 @@ struct {
  * the T0/T1 kick path.  CAKE_TIER_MAX = 4 so the alignment covers the array. */
 u64 tier_cpu_mask[CAKE_TIER_MAX] SEC(".bss") __attribute__((aligned(64)));
 
-/* kick_pending_mask (Gen 6) — bit i set while CPU i has an outstanding T0/T1
- * preemption kick that it has not yet acted on.
+/* kick_pending_mask — bit i set while CPU i has been handed an urgent task it
+ * has not switched to yet.
  *
- * A kicker claims its victim with an atomic fetch-OR and only kicks when the
- * bit was clear, so concurrent T0/T1 wakeups pick distinct victims instead of
+ * An enqueue claims its victim with an atomic fetch-OR and only uses it when
+ * the bit was clear, so concurrent T0/T1 wakeups pick distinct victims instead of
  * all landing on the lowest-numbered T3 CPU (LAVD gets the same effect by
  * CAS-ing the victim's est_stopping_clk in ask_cpu_yield_after()). The bit is
- * cleared by the victim itself in imperator_running (it switched tasks) or
- * imperator_tick (the kick did not lead to a switch).
+ * cleared by the victim itself: in imperator_running (it switched), in
+ * imperator_dispatch, or in imperator_tick as a last resort. While it is set,
+ * imperator_enqueue knows the task being switched out was displaced.
  *
  * Own cache line: written only on kicks and by the victim, read on every
  * kick-eligible enqueue. */
 u64 kick_pending_mask SEC(".bss") __attribute__((aligned(64)));
 u8  __kick_pending_pad[56] SEC(".bss");
+
+/* Bit i set while the task on CPU i is a producer (see is_producer()): the last
+ * choice as a preemption victim, since a whole frame waits on it. Only valid
+ * together with tier_cpu_mask; not cleared when the CPU goes idle. */
+u64 producer_cpu_mask SEC(".bss") __attribute__((aligned(64)));
+u8  __producer_pad[56] SEC(".bss");
 
 /* Helper: mark an LLC's DSQ as non-empty.  Skip the store when already set to
  * avoid a needless write to a hot cache line on every enqueue. */
@@ -421,6 +427,9 @@ struct imperator_task_ctx *alloc_task_ctx_cold(struct task_struct *p)
     ctx->burst_acc_us     = 0;
     ctx->__pad16          = 0;
     ctx->last_sleep_at    = 0;
+    ctx->last_wake_at     = 0;
+    ctx->wake_us          = 0;
+    ctx->__pad2           = 0;
 
     /* FIX (C-2): Initialise pending_futex_op to CAKE_FUTEX_OP_UNSET (0xFF).
      *
@@ -585,15 +594,56 @@ static __always_inline bool wakeup_from_irq(u64 wake_flags)
     return false;
 }
 
+/* Track how often a thread wakes other threads of its own process (after LAVD's
+ * wake_freq). A CPU-limited game main thread never sleeps, so by burst length
+ * it is indistinguishable from a compiler; what sets it apart is that it hands
+ * work to its render and job threads every frame. */
+static __always_inline void note_producer(struct task_struct *p)
+{
+    struct task_struct *waker = bpf_get_current_task_btf();
+
+    if (waker->tgid != p->tgid || waker == p ||
+        imperator_in_hardirq_or_nmi() || imperator_in_serving_softirq())
+        return;
+
+    struct imperator_task_ctx *w = bpf_task_storage_get(&task_ctx, waker, 0, 0);
+    if (!w)
+        return;
+
+    u32 now = (u32)scx_bpf_now();
+    u32 gap = now - w->last_wake_at;
+    /* A broadcast to several workers is one event. */
+    if (w->last_wake_at && gap < 1000000)
+        return;
+    if (w->last_wake_at) {
+        u32 us = gap >> 10;
+        u16 sample = us > 0xFFFF ? 0xFFFF : (u16)us, avg = w->wake_us;
+        w->wake_us = avg ? (u16)(avg - (avg >> 2) + (sample >> 2)) : sample;
+    }
+    w->last_wake_at = now ? now : 1;
+}
+
+static __always_inline bool is_producer(struct imperator_task_ctx *tctx, u32 now)
+{
+    return tctx->wake_us && tctx->wake_us <= FRAME_CADENCE_MAX_US &&
+           (u32)(now - tctx->last_wake_at) < 2 * FRAME_CADENCE_MAX_US * 1000U;
+}
+
 s32 BPF_STRUCT_OPS(imperator_select_cpu, struct task_struct *p, s32 prev_cpu,
                    u64 wake_flags)
 {
-    /* audit/G5-5: SCX_WAKE_SYNC is left to scx_bpf_select_cpu_dfl(). It
-     * prefers an idle cache-affine prev_cpu, and only co-locates the wakee
-     * with the waker when the waker's local DSQ is empty and idle CPUs
-     * exist. */
+    note_producer(p);
+
     u32 tc_id = bpf_get_smp_processor_id() & (CAKE_MAX_CPUS - 1);
     struct imperator_scratch *scr = &global_scratch[tc_id];
+
+    /* For a SYNC wakeup the kernel puts the wakee on the waker's own local DSQ
+     * even while other CPUs are idle. That only pays off if the waker is about
+     * to sleep; behind a frame thread the wakee waits out its whole burst. */
+    if ((wake_flags & SCX_WAKE_SYNC) &&
+        MBOX_GET_TIER(imperator_relaxed_load_u8(&mega_mailbox[tc_id].flags)) != CAKE_TIER_CRITICAL)
+        wake_flags &= ~(u64)SCX_WAKE_SYNC;
+
     s32 cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &scr->dummy_idle);
 
     if (scr->dummy_idle) {
@@ -752,7 +802,7 @@ s32 BPF_STRUCT_OPS(imperator_select_cpu, struct task_struct *p, s32 prev_cpu,
         /* audit/G5-5: wake_flags are SCX_WAKE_* bits, not SCX_ENQ_* bits.
          * On 6.12-6.18 WF_SYNC (0x10) equals ENQUEUE_HEAD (0x10), so SYNC
          * wakees were inserted at the head of the local DSQ. */
-        scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu, slice, 0);
+        scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu, slice, SCX_ENQ_IMMED);
 
         /* FIX (#11): Count idle-path direct dispatches for accurate TUI stats. */
         if (enable_stats) {
@@ -813,69 +863,95 @@ static __always_inline u64 requeue_slice(struct imperator_task_ctx *tctx)
  * task pinned or affinitized elsewhere (per-CPU kworkers, Wine threads with
  * an affinity mask) kicked a CPU it could not run on, so the kick was wasted
  * and the task still waited. */
+static __always_inline bool claim_cpu(struct task_struct *p, u32 cpu, u32 now32)
+{
+    if (!bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+        return false;
+
+    u32 since = imperator_relaxed_load_u32(&mega_mailbox[cpu & (CAKE_MAX_CPUS - 1)].lock_since);
+    if (unlikely(lock_window_open(since, now32))) {
+        if (enable_stats) {
+            struct imperator_stats *s = get_local_stats();
+            if (s) s->nr_lock_holder_protects++;
+        }
+        return false;
+    }
+
+    u64 bit = 1ULL << cpu;
+    /* false: another enqueue claimed it first */
+    return !(__sync_fetch_and_or(&kick_pending_mask, bit) & bit);
+}
+
 static __always_inline s32 claim_victim(struct task_struct *p, u64 cand, u32 now32)
 {
     for (int i = 0; i < 8 && cand; i++) {
         u32 cpu = BIT_SCAN_FORWARD_U64(cand);
         cand &= cand - 1;
         /* Keep the mask in the bytecode: the verifier must see cpu < 64
-         * before the mailbox index below (CTZ lowers to a table lookup). */
+         * before the mailbox index (CTZ lowers to a table lookup). */
         barrier_var(cpu);
         cpu &= CAKE_MAX_CPUS - 1;
 
-        if (!bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
-            continue;
-
-        u32 since = imperator_relaxed_load_u32(&mega_mailbox[cpu].lock_since);
-        if (unlikely(lock_window_open(since, now32))) {
-            if (enable_stats) {
-                struct imperator_stats *s = get_local_stats();
-                if (s) s->nr_lock_holder_protects++;
-            }
-            continue;
-        }
-
-        u64 bit = 1ULL << cpu;
-        if (__sync_fetch_and_or(&kick_pending_mask, bit) & bit)
-            continue;  /* another enqueue claimed it first */
-        return (s32)cpu;
+        if (claim_cpu(p, cpu, now32))
+            return (s32)cpu;
     }
     return -1;
 }
 
-/* ── [F] PREEMPTION KICK ──────────────────────────────────────────────────
- * A T0/T1 task was queued while every CPU was busy: kick a CPU in the same
- * LLC that runs lower-priority work — T3 first, T2 only when no T3 CPU is
- * eligible — so it reschedules and pulls the waiting task from the LLC DSQ.
- * T0/T1 CPUs are never victims, and T2/T3 enqueues never kick (A/B: kicking
- * for T3 cost 16fps of 1% lows in Arc Raiders).
- *
- * Candidates come from tier_cpu_mask[t] & llc_cpu_mask[llc]: O(1) masks
- * maintained by imperator_running/imperator_stopping. CPUs with a kick still
- * pending are filtered up front; claim_victim() re-checks atomically. */
-static __always_inline void try_preempt_victim(struct task_struct *p, u32 llc, u64 now)
+/* ── [F] PREEMPTION VICTIM ────────────────────────────────────────────────
+ * Pick and claim a CPU in the task's LLC that runs lower-priority work, or
+ * return -1. Candidates come from tier_cpu_mask[t] & llc_cpu_mask[llc]: O(1)
+ * masks maintained by imperator_running/imperator_stopping. CPUs with a kick
+ * still pending are filtered up front; claim_cpu() re-checks atomically. */
+/* What an urgent wakeup may displace. A displaced T1/T2 task resumes on the same
+ * CPU within the urgent task's burst, so the limit is how long that burst is. */
+enum { TAKE_T3, TAKE_WORKERS, TAKE_ANY };
+#define BRIEF_US   (quantum_ns >> 12)
+#define MODEST_US  (quantum_ns >> 11)
+
+static __always_inline u32 take_level(struct imperator_task_ctx *tctx, u8 tier)
 {
-    u64 llc_mask = imperator_relaxed_load_u64(&llc_cpu_mask[llc & (CAKE_MAX_LLCS - 1)]);
-    u64 pending  = imperator_relaxed_load_u64(&kick_pending_mask);
-    u64 allowed  = ~0ULL;
+    u16 rt = EXTRACT_AVG_RT(tctx->deficit_avg_fused);
 
-    /* A single-CPU task can only ever be helped by its own CPU. */
+    if (GET_TIER(tctx) == CAKE_TIER_CRITICAL)
+        return TAKE_ANY;
+    if (tier != CAKE_TIER_CRITICAL)
+        return TAKE_T3;
+    return rt <= BRIEF_US ? TAKE_ANY : rt <= MODEST_US ? TAKE_WORKERS : TAKE_T3;
+}
+
+/* Pick and claim a CPU in the task's LLC that runs less urgent work, or return
+ * -1: T3 first, then T2/T1 threads that are not producers, then producers. */
+static __always_inline s32 pick_victim(struct task_struct *p, u32 llc, u32 level, u32 now32)
+{
+    u64 base = imperator_relaxed_load_u64(&llc_cpu_mask[llc & (CAKE_MAX_LLCS - 1)]) &
+               ~imperator_relaxed_load_u64(&kick_pending_mask);
+
     if (p->nr_cpus_allowed == 1)
-        allowed = 1ULL << ((u32)scx_bpf_task_cpu(p) & (CAKE_MAX_CPUS - 1));
-
-    u64 base = llc_mask & allowed & ~pending;
+        base &= 1ULL << ((u32)scx_bpf_task_cpu(p) & (CAKE_MAX_CPUS - 1));
     if (!base)
-        return;
+        return -1;
 
-    s32 victim = claim_victim(p,
-        imperator_relaxed_load_u64(&tier_cpu_mask[CAKE_TIER_BULK]) & base, (u32)now);
-    if (victim < 0)
-        victim = claim_victim(p,
-            imperator_relaxed_load_u64(&tier_cpu_mask[CAKE_TIER_FRAME]) & base, (u32)now);
-    if (victim < 0)
-        return;
+    s32 v = claim_victim(p, imperator_relaxed_load_u64(&tier_cpu_mask[CAKE_TIER_BULK]) & base, now32);
+    if (v >= 0 || level == TAKE_T3)
+        return v;
 
-    scx_bpf_kick_cpu(victim, SCX_KICK_PREEMPT);
+    u64 prod = imperator_relaxed_load_u64(&producer_cpu_mask);
+    u64 t12 = base & (imperator_relaxed_load_u64(&tier_cpu_mask[CAKE_TIER_FRAME]) |
+                      imperator_relaxed_load_u64(&tier_cpu_mask[CAKE_TIER_INTERACT]));
+    v = claim_victim(p, t12 & ~prod, now32);
+    if (v >= 0 || level != TAKE_ANY)
+        return v;
+    return claim_victim(p, t12 & prod, now32);
+}
+
+static __always_inline void insert_preempt(struct task_struct *p, struct imperator_task_ctx *tctx,
+                                           s32 victim, u8 tier, u64 slice, u64 enq_flags)
+{
+    if (tier == CAKE_TIER_CRITICAL)
+        __sync_fetch_and_or(&tctx->packed_info, XFLAG(CAKE_XF_URGENT));
+    scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | victim, slice,
+                       enq_flags | SCX_ENQ_PREEMPT | SCX_ENQ_IMMED);
     if (enable_stats) {
         struct imperator_stats *s = get_local_stats();
         if (s) s->nr_preempt_kicks++;
@@ -940,6 +1016,43 @@ void BPF_STRUCT_OPS(imperator_enqueue, struct task_struct *p, u64 enq_flags)
             if (s) {
                 s->nr_old_flow_dispatches++;
                 s->nr_tier_dispatches[rq_tier & (CAKE_TIER_MAX - 1)]++;
+            }
+        }
+
+        /* Displaced by a brief urgent task (this CPU's claim is still set):
+         * resume right behind it instead of joining the shared queue. */
+        if (tctx_reg && rq_tier <= CAKE_TIER_FRAME && !(enq_flags & SCX_ENQ_REENQ) &&
+            (u32)scx_bpf_task_cpu(p_reg) == enq_cpu &&
+            (imperator_relaxed_load_u64(&kick_pending_mask) & (1ULL << enq_cpu))) {
+            u64 ran = (u32)((u32)now_cached - tctx_reg->last_run_at);
+            u64 left = tctx_reg->next_slice > ran ? tctx_reg->next_slice - ran : 0;
+            if (left < 1000000)
+                left = 1000000;
+            scx_bpf_dsq_insert(p_reg, SCX_DSQ_LOCAL, left, enq_flags);
+            return;
+        }
+
+        /* Bounced off a CPU taken by an RT/DL task (SCX_ENQ_IMMED): the shared
+         * queue wakes nobody, so use an idle CPU directly if there is one. */
+        if (enq_flags & SCX_ENQ_REENQ) {
+            s32 idle = scx_bpf_pick_idle_cpu(p_reg->cpus_ptr, 0);
+            if (idle >= 0) {
+                scx_bpf_dsq_insert(p_reg, SCX_DSQ_LOCAL_ON | idle, requeue_slice(tctx_reg),
+                                   enq_flags | SCX_ENQ_IMMED);
+                scx_bpf_kick_cpu(idle, SCX_KICK_IDLE);
+                return;
+            }
+            /* Still the same urgent wakeup: look for another CPU. */
+            if (tctx_reg && (imperator_relaxed_load_u32(&tctx_reg->packed_info) &
+                             XFLAG(CAKE_XF_URGENT))) {
+                s32 victim = pick_victim(p_reg, enq_llc, take_level(tctx_reg, CAKE_TIER_CRITICAL),
+                                         (u32)now_cached);
+                if (victim >= 0) {
+                    insert_preempt(p_reg, tctx_reg, victim, CAKE_TIER_CRITICAL,
+                                   tctx_reg->next_slice, enq_flags);
+                    return;
+                }
+                vtime = tier_deadline(now_cached, CAKE_TIER_CRITICAL, 0);
             }
         }
 
@@ -1070,11 +1183,19 @@ void BPF_STRUCT_OPS(imperator_enqueue, struct task_struct *p, u64 enq_flags)
 
     u64 vtime = tier_deadline(now_cached, tier, advance);
 
+    /* Hand the task to one specific CPU. A shared-queue insert plus a kick let
+     * another CPU take the task first, leaving the victim switched out for
+     * nothing and its claim set until the next tick. */
+    if (tier <= CAKE_TIER_INTERACT) {
+        s32 victim = pick_victim(p_reg, enq_llc, take_level(tctx_reg, tier), (u32)now_cached);
+        if (victim >= 0) {
+            insert_preempt(p_reg, tctx_reg, victim, tier, slice, enq_flags);
+            return;
+        }
+    }
+
     scx_bpf_dsq_insert_vtime(p_reg, LLC_DSQ_BASE + enq_llc, slice, vtime, enq_flags);
     llc_mark_nonempty(enq_llc);
-
-    if (tier <= CAKE_TIER_INTERACT)
-        try_preempt_victim(p_reg, enq_llc, now_cached);
 }
 
 /* ── KEEP THE EXPIRING TASK RUNNING (Gen 6) ──────────────────────────────
@@ -1176,11 +1297,15 @@ void BPF_STRUCT_OPS(imperator_dispatch, s32 raw_cpu, struct task_struct *prev)
 {
     u32 my_llc = cpu_llc_id[raw_cpu & (CAKE_MAX_CPUS - 1)];
 
+    u64 my_bit = 1ULL << (raw_cpu & (CAKE_MAX_CPUS - 1));
+    if (unlikely(imperator_relaxed_load_u64(&kick_pending_mask) & my_bit))
+        __sync_fetch_and_and(&kick_pending_mask, ~my_bit);
+
     if (prev && keep_prev_running(prev, my_llc & (CAKE_MAX_LLCS - 1)))
         return;
 
     /* Local LLC first — zero cross-CCD contention in steady state */
-    if (scx_bpf_dsq_move_to_local(LLC_DSQ_BASE + my_llc, 0))
+    if (imperator_move_to_local(LLC_DSQ_BASE + my_llc, SCX_ENQ_IMMED))
         return;
 
     /* audit/G5-6: move_to_local() also fails when every queued task is affine
@@ -1239,7 +1364,7 @@ void BPF_STRUCT_OPS(imperator_dispatch, s32 raw_cpu, struct task_struct *prev)
     /* Steal from cheapest LLC first when ETD data is available */
     if (cheapest_llc < nr_llcs && min_cost > 0) {
         steal_mask &= ~(1u << cheapest_llc);
-        if (scx_bpf_dsq_move_to_local(LLC_DSQ_BASE + cheapest_llc, 0))
+        if (imperator_move_to_local(LLC_DSQ_BASE + cheapest_llc, SCX_ENQ_IMMED))
             return;
         if (!scx_bpf_dsq_nr_queued(LLC_DSQ_BASE + cheapest_llc))
             imperator_relaxed_store_u8(&llc_nonempty[cheapest_llc & (CAKE_MAX_LLCS - 1)].nonempty, 0);
@@ -1252,7 +1377,7 @@ void BPF_STRUCT_OPS(imperator_dispatch, s32 raw_cpu, struct task_struct *prev)
          * so victim is always a valid LLC index — no bounds check needed. */
         u32 victim = BIT_SCAN_FORWARD_U32(steal_mask);
         steal_mask &= steal_mask - 1;  /* clear LSB */
-        if (scx_bpf_dsq_move_to_local(LLC_DSQ_BASE + victim, 0))
+        if (imperator_move_to_local(LLC_DSQ_BASE + victim, SCX_ENQ_IMMED))
             return;
         if (!scx_bpf_dsq_nr_queued(LLC_DSQ_BASE + victim))
             imperator_relaxed_store_u8(&llc_nonempty[victim & (CAKE_MAX_LLCS - 1)].nonempty, 0);
@@ -1529,6 +1654,14 @@ void BPF_STRUCT_OPS(imperator_running, struct task_struct *p)
      * only its own bit (1ULL << run_cpu) — no two CPUs contend on the same
      * bit.  The word-level atomic prevents torn read-modify-write when two
      * CPUs in different tiers update the same u64 simultaneously. */
+    bool prod = is_producer(tctx, tctx->last_run_at);
+    if (prod != !!(imperator_relaxed_load_u64(&producer_cpu_mask) & run_bit)) {
+        if (prod)
+            __sync_fetch_and_or(&producer_cpu_mask, run_bit);
+        else
+            __sync_fetch_and_and(&producer_cpu_mask, ~run_bit);
+    }
+
     __sync_fetch_and_or(&tier_cpu_mask[tier & (CAKE_TIER_MAX - 1)], 1ULL << run_cpu);
 }
 
@@ -1562,16 +1695,22 @@ static const u16 tier_overrun_gate[4] = {
  * budget gap (80ms on Default) and made it the first victim of every T0/T1
  * preemption kick. Such a task is held at T2.
  *
+ * A CPU-limited main thread has no sleeps to measure. It is recognised by the
+ * producer signal instead: waking threads of its own process at the same rate.
+ *
  * Bulk work does not match: a compiler or a worker draining a job queue
  * either sleeps rarely (period ≫ 34ms) or barely at all between jobs (duty
  * ≈ 100%). LAVD gets the same separation from wait_freq/wake_freq feeding
  * its latency-criticality score. */
-static __always_inline u8 cadence_cap(u8 tier, u16 avg_rt, u16 cadence)
+static __always_inline u8 cadence_cap(struct imperator_task_ctx *tctx, u8 tier, u16 rt, u32 now)
 {
-    if (tier == CAKE_TIER_BULK && cadence && cadence <= FRAME_CADENCE_MAX_US &&
-        avg_rt < cadence - (cadence >> 3))
+    u16 cadence = tctx->cadence_us;
+
+    if (tier != CAKE_TIER_BULK)
+        return tier;
+    if (cadence && cadence <= FRAME_CADENCE_MAX_US && rt < cadence - (cadence >> 3))
         return CAKE_TIER_FRAME;
-    return tier;
+    return is_producer(tctx, now) ? CAKE_TIER_FRAME : tier;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -1641,6 +1780,7 @@ void reclassify_task_cold(struct imperator_task_ctx *tctx, bool runnable)
      * change → recheck every 1024th stop. T3 tasks (bulk) may transition
      * → recheck every 16th stop. Uses per-task counter + RODATA masks. */
     u8 stable = (packed >> SHIFT_STABLE) & 3;
+
     if (stable == 3) {
         /* FIX (#2 / #9): EWMA computation moved inside the early-return branch.
          *
@@ -1692,7 +1832,7 @@ void reclassify_task_cold(struct imperator_task_ctx *tctx, bool runnable)
             else if (new_avg < g1) spot_tier = 1;
             else if (new_avg < g2) spot_tier = 2;
             else                   spot_tier = 3;
-            spot_tier = cadence_cap(spot_tier, new_avg, tctx->cadence_us);
+            spot_tier = cadence_cap(tctx, spot_tier, new_avg, now);
 
             if (spot_tier != tier) {
                 u32 reset = packed & ~((u32)3 << SHIFT_STABLE);
@@ -1816,7 +1956,7 @@ void reclassify_task_cold(struct imperator_task_ctx *tctx, bool runnable)
     /* ── FRAME-CADENCE CAP (Gen 6) ── applied last, so neither the hard-demote
      * cap nor overrun demotion can push a frame-paced thread into T3. */
     if (new_tier == CAKE_TIER_BULK) {
-        new_tier = cadence_cap(new_tier, new_avg, tctx->cadence_us);
+        new_tier = cadence_cap(tctx, new_tier, new_avg, now);
         if (new_tier != CAKE_TIER_BULK && enable_stats) {
             struct imperator_stats *s = get_local_stats();
             if (s) s->nr_cadence_caps++;
@@ -1918,7 +2058,7 @@ void BPF_STRUCT_OPS(imperator_stopping, struct task_struct *p, bool runnable)
      *                  queued wakeup it was stamped for. */
     u32 packed = imperator_relaxed_load_u32(&tctx->packed_info);
     u32 clr = packed & (FLOWFLAG(CAKE_FLAG_LOCK_HOLDER) | FLOWFLAG(CAKE_FLOW_IRQ_WAKE) |
-                        XFLAG(CAKE_XF_YIELDED));
+                        XFLAG(CAKE_XF_YIELDED) | XFLAG(CAKE_XF_URGENT));
     u32 set = 0;
     if (!sleeping && (packed & FLOWFLAG(CAKE_FLAG_LOCK_HOLDER)))
         set |= XFLAG(CAKE_XF_LOCK_BOOST);
@@ -1984,10 +2124,10 @@ void BPF_STRUCT_OPS(imperator_dump_task, struct scx_dump_ctx *dctx, struct task_
 
     u32 packed = imperator_relaxed_load_u32(&tctx->packed_info);
     u32 fused  = tctx->deficit_avg_fused;
-    scx_bpf_dump("  \\_ imperator: tier=%u stable=%u avg_rt=%uus burst=%uus cadence=%uus "
+    scx_bpf_dump("  \\_ imperator: tier=%u stable=%u avg_rt=%uus burst=%uus cadence=%uus wake=%uus "
                  "deficit=%uus slice=%lluns flags=0x%x overrun=0x%x\n",
                  GET_TIER_RAW(packed), (packed >> SHIFT_STABLE) & 3,
-                 EXTRACT_AVG_RT(fused), tctx->burst_acc_us, tctx->cadence_us,
+                 EXTRACT_AVG_RT(fused), tctx->burst_acc_us, tctx->cadence_us, tctx->wake_us,
                  EXTRACT_DEFICIT(fused), tctx->next_slice,
                  (packed >> SHIFT_XFLAGS) & 0xFFF, tctx->overrun_count);
 }

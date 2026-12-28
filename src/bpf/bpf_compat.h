@@ -143,6 +143,18 @@
     #define BIT_SCAN_FORWARD_U32(mask) __builtin_ctz(mask)
 #endif
 
+/* move_to_local with enq_flags (7.1+). libbpf ignores everything after the last
+ * "___", so the v2 kfunc needs the extra suffix to resolve; the scx header's
+ * ___v2 declaration falls back to v1 and drops the flags. */
+bool scx_bpf_dsq_move_to_local___v2___imp(u64 dsq_id, u64 enq_flags) __ksym __weak;
+
+static __always_inline bool imperator_move_to_local(u64 dsq_id, u64 enq_flags)
+{
+    if (enq_flags && bpf_ksym_exists(scx_bpf_dsq_move_to_local___v2___imp))
+        return scx_bpf_dsq_move_to_local___v2___imp(dsq_id, enq_flags);
+    return scx_bpf_dsq_move_to_local(dsq_id, 0);
+}
+
 /* rq access: the imperator_get_rq() wrapper around scx_bpf_cpu_rq() was
  * removed in Gen 6. scx_bpf_cpu_rq() is deprecated upstream (use
  * scx_bpf_locked_rq() for the rq the kernel already holds, or
@@ -172,6 +184,14 @@
 #define IMP_HARDIRQ_MASK    (0x0fUL << IMP_HARDIRQ_SHIFT)
 #define IMP_NMI_MASK        (0x0fUL << IMP_NMI_SHIFT)
 #define IMP_SOFTIRQ_OFFSET  (1UL << IMP_SOFTIRQ_SHIFT)
+/* 7.3+ layout: softirq unchanged; hardirq at bits 24-27; NMI flag at bit 28
+ * (bits 29-31 are NMI too only where the resched bit lives in another word,
+ * so only bit 28 is tested). */
+#define IMP_HARDIRQ_MASK_V2 (0x0fUL << 24)
+#define IMP_NMI_MASK_V2     (0x01UL << 28)
+
+/* Marker for the 7.3+ layout (kernel/softirq.c, same series). */
+extern const unsigned long local_interrupt_disable_state __ksym __weak;
 
 extern bool CONFIG_PREEMPT_RT __kconfig __weak;
 
@@ -206,7 +226,17 @@ static __always_inline int imperator_preempt_count(void)
  * expiry (nanosleep, futex/poll/epoll timeouts, timerfd). */
 static __always_inline bool imperator_in_hardirq_or_nmi(void)
 {
-    return imperator_preempt_count() & (IMP_HARDIRQ_MASK | IMP_NMI_MASK);
+    int pc = imperator_preempt_count();
+
+    /* Linux 7.3 inserted an 8-bit hardirq-disable count at bits 16-23 and
+     * moved the hardirq count to bits 24-27 and NMI to bit 28. The per-CPU
+     * local_interrupt_disable_state variable arrived in the same series, so
+     * its presence identifies the new layout. With the old masks on a 7.3+
+     * kernel this test read the disable count instead: real interrupts went
+     * undetected and counted-irq-disabled task context looked like one. */
+    if (bpf_ksym_exists(&local_interrupt_disable_state))
+        return pc & (IMP_HARDIRQ_MASK_V2 | IMP_NMI_MASK_V2);
+    return pc & (IMP_HARDIRQ_MASK | IMP_NMI_MASK);
 }
 
 /* Serving a softirq (network RX, block completion, timer_list). */

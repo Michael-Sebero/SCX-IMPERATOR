@@ -51,6 +51,7 @@ enum imperator_flow_flags {
 enum imperator_xflags {
     CAKE_XF_YIELDED    = 1 << 0,  /* sched_yield(): do not keep running in dispatch */
     CAKE_XF_LOCK_BOOST = 1 << 1,  /* preempted while holding a lock: deadline advance */
+    CAKE_XF_URGENT     = 1 << 2,  /* T0 wakeup handed to a CPU, not run yet */
 };
 #define SHIFT_XFLAGS        16
 #define XFLAG(f)            ((u32)(f) << SHIFT_XFLAGS)
@@ -161,7 +162,12 @@ struct imperator_task_ctx {
      * the next block is one cadence sample. Not consumed. */
     u32 last_sleep_at;     /* bytes 44-47 */
 
-    u8  __pad[16];         /* bytes 48-63: reserved */
+    u8  __pad[8];          /* bytes 48-55: reserved */
+    /* Producer signal: average interval between this thread's wakeups of
+     * other threads in its own process (~µs, 0 = none seen). */
+    u32 last_wake_at;      /* bytes 56-59 */
+    u16 wake_us;           /* bytes 60-61 */
+    u16 __pad2;            /* bytes 62-63 */
 } __attribute__((aligned(64)));
 
 _Static_assert(sizeof(struct imperator_task_ctx) == 64,

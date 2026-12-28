@@ -6,13 +6,13 @@
 | :--- | :--- | :--- |
 | **I** | IRQ-Aware | Wakeups from hardware interrupts, softirqs, ksoftirqd and timers run at T0 for one dispatch; bulk (T3) tasks at T2 (§4) |
 | **M** | Multitiered | Four tiers, T0 Critical to T3 Bulk (§3) |
-| **P** | Preemptive | A queued T0/T1 wakeup claims and kicks a T3 (else T2) CPU in its LLC that the task may run on; a task past its slice yields only to queued work with an earlier deadline (§6, §7) |
+| **P** | Preemptive | A T0/T1 wakeup with no idle CPU is handed straight to a T3 CPU in its LLC; a short one may also displace T2 or T1 work, which resumes on the same CPU right after; a task past its slice yields only to queued work with an earlier deadline (§6, §7) |
 | **E** | EWMA | Tier comes from an asymmetric moving average: promotions settle in ~4 samples, demotions in ~16 (§3) |
 | **R** | Relayed | On a queued wakeup, the waker's tier is relayed to the task it wakes, floored at T1 (T2 for bulk tasks), for that dispatch (§4) |
 | **A** | Aging | Queue order is enqueue time plus a per-tier budget, so a waiting task overtakes newer higher-tier work once it has waited out the gap (§3) |
 | **T** | Topology | Per-LLC queues, ETD-ordered cross-LLC stealing, hybrid P/E-core steering (§7) |
 | **O** | Overrun | 4 of the last 8 samples over 1.5× the tier gate drops a task one tier (§3) |
-| **R** | Runtime | Classification input is observed CPU time between waking and sleeping, plus sleep cadence for frame-paced threads (§3) |
+| **R** | Runtime | Classification input is observed CPU time between waking and sleeping, plus sleep cadence and wakeup rate for frame-paced threads (§3) |
 
 > **ABSTRACT**: `scx_imperator` is a BPF CPU scheduler built on [sched_ext](https://github.com/sched-ext/scx), designed for **gaming workloads** on modern AMD and Intel hardware. It classifies every task by observed runtime behavior and routes work through a 4-tier priority system high-priority tasks like audio callbacks and mouse input get CPU time first, bulk work like compilers gets it last.
 >
@@ -27,7 +27,7 @@
 > - **Dispatch Latency Telemetry** Every queued task tracks its own scheduling latency (enqueue-to-run) as a per-task EWMA; mean dispatch latency is shown live in the TUI summary bar and clipboard export, or logged periodically in headless mode via `--stats`
 > - **Desktop-First DVFS** Every tier requests full CPU clock; no power-saving throttle on background work, since `scx_imperator` targets mains-powered desktops. The request only takes effect under the schedutil governor (§5)
 >
-> Gen 6 (§12) made the IRQ-wake boost and lock-holder protection actually run (both were dead code before), removed the inactive preemption burst credit, and fixed burst accounting so CPU-bound tasks reach T3.
+> Gen 6 (§12) made the IRQ-wake boost and lock-holder protection actually run (both were dead code before), removed the inactive preemption burst credit, and fixed burst accounting so CPU-bound tasks reach T3. Gen 7 ([§13](#13-gen-7-changes)) keeps a CPU-limited game main thread out of T3 and roughly doubles frame rate under a saturating background load in the VM benchmark.
 
 ## Navigation
 
@@ -43,6 +43,7 @@
 - [10. Known Limitations](#10-known-limitations)
 - [11. Gen 5 Changes](#11-gen-5-changes)
 - [12. Gen 6 Changes](#12-gen-6-changes)
+- [13. Gen 7 Changes](#13-gen-7-changes)
 
 ---
 
@@ -85,7 +86,7 @@ Traditional schedulers (CFS, EEVDF) optimize for **fairness** if a game and a co
 
 **scx_imperator's answer**: reject negotiated fairness in favor of imposed, structural rank with a bounded wait. Tasks are classified by *behavior* (how much CPU they use between sleeps), not by type or nice value. Once a task is ranked, its tier wins against everything queued at the same moment, with no per-dispatch negotiation. Rank is not unlimited: every tier has a deadline budget, so a lower-tier task that has waited long enough goes ahead of newer higher-tier work instead of starving (§3). Short-burst tasks (input, audio) get instant priority. Long-running tasks (compilers) get larger time slices but lower priority. The system self-tunes no manual tagging or cgroup setup required.
 
-**How that rank gets exercised**: enforcement keys off tier alone. Preemption kicks, deadline budgets, and slice lengths all come from the tier, not from per-task negotiation. But the machinery that *computes* placement leans the other way on purpose: idle-CPU selection, including where SYNC wakeups land, is delegated to the kernel's own atomic idle-claiming rather than reimplemented in BPF (§6); hybrid P-core placement (§7) is offered only as a hint and used only when the kernel reports the resulting CPU idle; a T2/T3 preemption kick that looked correct in theory was removed after A/B testing showed a measurable frame-rate regression. Rank decides the order, budgets bound the wait. Getting there isn't guesswork.
+**How that rank gets exercised**: enforcement keys off tier alone. Preemption kicks, deadline budgets, and slice lengths all come from the tier, not from per-task negotiation. But the machinery that *computes* placement leans the other way on purpose: idle-CPU selection is delegated to the kernel's own atomic idle-claiming rather than reimplemented in BPF (§6), with one exception: SYNC placement on the waker's CPU is allowed only when the waker is T0; hybrid P-core placement (§7) is offered only as a hint and used only when the kernel reports the resulting CPU idle; a T2/T3 preemption kick that looked correct in theory was removed after A/B testing showed a measurable frame-rate regression. Rank decides the order, budgets bound the wait. Getting there isn't guesswork.
 
 ---
 
@@ -122,7 +123,7 @@ Up to Gen 4 the key was `(tier << 56) | timestamp`: strict priority with no agin
 4. **EWMA authority**: After ~4 bursts, the EWMA avg_runtime becomes authoritative. A nice -5 task that runs 50ms bursts reclassifies to T3 regardless of nice value.
 5. **Asymmetric convergence**: Promotions (shorter runtime) converge in ~4 samples (α = 1/4); demotions (longer runtime) take ~16 (α = 1/16). Hysteresis gates stop oscillation at the boundaries: promotion requires the average to fall below 90% of the gate (90µs / 1800µs / 7200µs).
 6. **Overrun demotion**: On each full reclassification pass, an 8-bit shift register records whether the sample exceeded 1.5× the tier gate (150µs / 3ms / 12ms, T0–T2). When 4 of the last 8 recorded samples did, the task drops one tier. An average above 24ms with a stable tier forces T3 outright.
-7. **Frame-cadence cap**: Every real sleep feeds an α = 1/4 average of the sleep-to-sleep period (`cadence_us`). A task whose period is at most 34ms (≈ 30 Hz or faster) and whose average burst is under 7/8 of that period is held at T2 instead of T3, whatever the hard-demote cap or overrun register say. That covers a game main or simulation thread running 8–14ms of a 16.6ms frame; a compiler or a worker draining a job queue either sleeps rarely or barely at all between jobs and still reaches T3. The signal comes from LAVD's `wait_freq`.
+7. **Frame-cadence cap**: Every real sleep feeds an α = 1/4 average of the sleep-to-sleep period (`cadence_us`). A task whose period is at most 34ms (≈ 30 Hz or faster) and whose average burst is under 7/8 of that period is held at T2 instead of T3, whatever the hard-demote cap or overrun register say. That covers a game main or simulation thread running 8–14ms of a 16.6ms frame; a compiler or a worker draining a job queue either sleeps rarely or barely at all between jobs and still reaches T3. The signal comes from LAVD's `wait_freq`. A CPU-limited main thread never sleeps, so it is recognised by a second signal (`wake_us`): a thread that wakes other threads of its own process at 30 Hz or faster, and did so within the last 68ms, is held at T2 as well. That is LAVD's `wake_freq`, limited to one process.
 8. **Graduated backoff**: Once a task's tier has been stable for 3 consecutive stops, the full reclassification path slows: T0 every 1024th stop, T1 every 128th, T2 every 32nd, T3 every 16th. The EWMA still updates every stop, and a spot check resets the backoff as soon as the new average would cross a gate.
 9. **Post-sleep recovery**: When a task wakes after sleeping more than 500ms and is queued because no CPU is idle, its average is moved halfway toward the midpoint of its current tier (50µs / 1050µs / 5000µs / 8001µs) before it is queued, so a thread that spent a loading screen at T3 doesn't need 10+ bursts to recover. Wakeups placed directly on an idle CPU skip this step.
 10. **Fork and exec**: Every new task, forked threads included, is seeded from its own nice value, and classification carries across `exec` (sched_ext has no exec hook). The fork-inheritance and exec-reset branches that used to sit in `imperator_init_task` never ran, because task storage is created in `ops.enable`, after `init_task`; Gen 6 removed them.
@@ -239,7 +240,9 @@ cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver
 
 ```
 select_cpu
-  ├── scx_bpf_select_cpu_dfl() finds an idle CPU (SCX_WAKE_SYNC placement is the kernel's)
+  ├── waker woke a thread of its own process → producer sample (wake_us)
+  ├── SCX_WAKE_SYNC kept only if the waker is T0 (about to sleep)
+  ├── scx_bpf_select_cpu_dfl() finds an idle CPU
   │     → hybrid: if the pick is an E-core, repeat the search from a P-core hint, keep it only if idle
   │     → direct dispatch via SCX_DSQ_LOCAL_ON with the task's own slice
   └── All busy → IRQ context (preempt count) or ksoftirqd waker? stamp CAKE_FLOW_IRQ_WAKE; return prev_cpu
@@ -283,7 +286,8 @@ fexit/tp  → futex wait/lock return → lock holder + mailbox.lock_since; futex
 | `imperator_task_ctx` | 64B (1 cache line) | Per-task EWMA state, tier, deficit, burst accumulator, sleep cadence, lock state, dispatch latency EWMA |
 | `mega_mailbox_entry` | 64B (1 cache line) | Per-CPU tier broadcast for waker inheritance, DVFS cache, lock-holder timestamp |
 | `imperator_stats` | 256B per CPU | Scheduler counters, summed by the loader |
-| `kick_pending_mask` | 64B (1 cache line) | Bit per CPU with an outstanding preemption kick; claimed atomically by kickers |
+| `producer_cpu_mask` | 64B (1 cache line) | Bit per CPU running a producer thread, the last choice as a victim |
+| `kick_pending_mask` | 64B (1 cache line) | Bit per CPU handed an urgent task it has not switched to yet; claimed atomically |
 
 ### `imperator_task_ctx` Layout
 
@@ -304,7 +308,10 @@ fexit/tp  → futex wait/lock return → lock holder + mailbox.lock_since; futex
 | 40–41 | `burst_acc_us` | CPU time (~µs, saturating at 65535) summed across preempted bouts since the task last slept |
 | 42–43 | `__pad16` | Reserved |
 | 44–47 | `last_sleep_at` | Wall-clock ns of the previous real sleep (cadence sample origin) |
-| 48–63 | `__pad` | Reserved |
+| 48–55 | `__pad` | Reserved |
+| 56–59 | `last_wake_at` | Wall-clock ns when the task last woke a thread of its own process |
+| 60–61 | `wake_us` | EWMA of the interval between those wakeups in ~µs (producer signal) |
+| 62–63 | `__pad2` | Reserved |
 
 ---
 
@@ -347,15 +354,23 @@ This path was compiled out up to Gen 4 (see [§11](#11-gen-5-changes)); its know
 
 ### Preemption Kick
 
-When a T0 or T1 task is queued while every CPU is busy, a victim CPU in the same LLC is kicked immediately: a CPU running a T3 task, or failing that one running a T2 task. Candidates are walked lowest index first, up to 8 per tier, and a CPU is taken only if:
+When a T0 or T1 task wakes while every CPU is busy, one CPU in the same LLC is claimed and the task is inserted into that CPU's local queue with `SCX_ENQ_PREEMPT`. Which CPUs qualify depends on the task:
 
-- the queued task is allowed to run there (a single-CPU task only considers its own CPU);
-- it is not running a lock holder inside its protection window (§4);
-- no other enqueue has claimed it yet — claims are an atomic fetch-OR on `kick_pending_mask`, released by the victim when it switches tasks or at its next tick.
+| Waking task | May displace |
+| :--- | :--- |
+| Any T0/T1 wakeup | T3 |
+| Woken by an interrupt, average burst up to half a quantum (1ms on Default) | T3, then T2/T1 threads that are not producers |
+| Own tier T0, or woken by an interrupt with an average burst up to a quarter quantum (0.5ms) | T3, then non-producers, then producers |
 
-Up to Gen 5 the victim was always the lowest-numbered T3 (else T2) CPU: a burst of T0/T1 wakeups kicked the same CPU over and over, and a pinned or affinitized task (per-CPU kworkers, Wine threads with an affinity mask) kicked a CPU it could not run on. LAVD gets distinct victims the same way, by CAS-ing the victim's estimated stop time.
+Producers (§3) come last because a whole frame waits on them. `producer_cpu_mask` holds one bit per CPU running one, updated on every task switch.
 
-T0 and T1 CPUs are never kicked to run another latency-critical task, and T2/T3 enqueues never kick (A/B testing showed a 1% low regression). Up to Gen 4 the candidate mask was built from the compile-time `nr_cpus = 8`, so CPUs 8 and above were never kicked.
+The task must be allowed to run on the CPU, the CPU must not be running a lock holder inside its protection window (§4), and no other enqueue may have claimed it. Candidates are walked lowest index first, up to 8 per tier. T2 and T3 wakeups never preempt: tested again in Gen 7, T2 preempting T3 did not raise frame rate and cost 7% of the 1% low under a light desktop load.
+
+An urgent task that bounces off a CPU taken by an RT thread keeps its urgency and looks for another CPU.
+
+A displaced T0–T2 task goes back into the same CPU's local queue with the rest of its slice, so it resumes as soon as the brief task sleeps. T3 tasks return to the shared queue.
+
+Up to Gen 6 the urgent task went into the shared queue and the victim was only kicked. Any CPU could take the task first, which left the victim switched out for nothing and its claim set until its next tick; in that window T2 CPUs were kicked while T3 work ran elsewhere.
 
 ### Slice Expiry
 
@@ -407,6 +422,7 @@ sudo sysctl -qw kernel.bpf_stats_enabled=1 && sleep 10 && sudo bpftool prog show
 | **DRR++** | Deficit Round Robin++. Network CAKE flow-fairness algorithm adapted for CPU task scheduling. |
 | **Jitter** | Variance in scheduling latency between consecutive events. Low jitter = consistent frame delivery. |
 | **Dispatch Latency** | Time between a task entering the dispatch queue and actually running. Tracked per-task as `jitter_ewma_us`; mean shown live in TUI summary bar. |
+| **Producer** | A thread that wakes other threads of its own process at 30 Hz or faster. Held at T2 however long its bursts are (§3). |
 | **Cadence** | EWMA of a task's sleep-to-sleep period. A short cadence with idle time in each period marks a frame-paced thread, which is held at T2 (§3). |
 | **Lock Holder** | A task that returned from a futex wait/lock in its current run and has not called futex wake/unlock. Protected from preemption for a short window (§4). |
 | **kns** | Kilonanoseconds — nanoseconds divided by 1024 (right-shift by 10). Internal unit used for the deficit and the packed tier config to keep values in u16 range. |
@@ -444,6 +460,7 @@ sudo sysctl -qw kernel.bpf_stats_enabled=1 && sleep 10 && sudo bpftool prog show
 | Waker tier inheritance | scx_lavd (`lat_cri_waker/wakee`) |
 | Lock-holder detection and protection | scx_lavd (`lock.bpf.c`, `is_lock_holder_running()`, `consume_prev()`), bounded by a time window |
 | Burst-since-last-sleep classification | scx_lavd (`acc_runtime`; `max(avg_runtime, acc_runtime)` in `calc_sum_runtime_factor()`) |
+| Producer signal | scx_lavd (`wake_freq` in `calc_lat_cri()`), restricted to wakeups inside one process |
 | Frame-cadence cap | scx_lavd (`wait_freq` in `calc_lat_cri()`; sleep-only sampling as in `lavd_quiescent()`) |
 | IRQ-context detection via preempt count | scx `bpf_experimental.h`, as used by scx_lavd |
 | Distinct preemption victims, affinity-aware victim search | scx_lavd (`find_victim_cpu()`, `ask_cpu_yield_after()`) |
@@ -462,7 +479,8 @@ sudo sysctl -qw kernel.bpf_stats_enabled=1 && sleep 10 && sudo bpftool prog show
 | :--- | :--- |
 | **IRQ-wake scope** | Timer expirations are hardirq wakeups (§4), so every task waking from a timed sleep gets a one-dispatch boost, background tasks included. The T3→T2 cap keeps bulk tasks from preempting anything. Until Gen 6 this boost was effectively off (§12), so the project's earlier A/B results were measured without it; `--no-irq-boost` restores that behavior. |
 | **Lock-holder detection** | Keyed on futex return values, so condvar and job-queue waiters are flagged too; the protection window bounds the effect. Uncontended locks are invisible (§4). |
-| **Frame-cadence cap** | A periodic background job with the same shape as a game thread (sleeps ≥ 30 times a second, idle part of each period, bursts over 8ms) is also held at T2. |
+| **Frame-cadence cap** | A periodic background job with the same shape as a game thread (sleeps ≥ 30 times a second, idle part of each period, bursts over 8ms) is also held at T2. So is a multi-threaded background job whose threads wake each other 30 times a second (a parallel compressor or linker). |
+| **RT preemption before 7.1** | `SCX_ENQ_IMMED` does not exist, so a task on a CPU taken by an RT thread waits there until the RT thread sleeps. |
 | **Waker inheritance on 6.12–6.14** | Wakelist-delivered wakeups read the target CPU's mailbox (§4). |
 | **Victim choice** | Within a tier, candidates are still tried lowest index first; distinct victims come from the claim mask, not from comparing what each CPU is running. |
 | **Hybrid steering** | The first idle search has already claimed an E-core's idle bit; when the P-core retry succeeds, that E-core stays marked busy until it next passes through idle. The P-core scan doesn't check idleness (§7). |
@@ -535,3 +553,47 @@ The `--no-irq-boost` column isolates the classification and dispatch changes (bu
 
 On two LLCs (2 sockets × 4 cores), frame-thread wake p50/p90 went from 281/1289 µs to 99/642 µs and overrunning frames from 83 to 45. The scheduler stayed enabled through every run; ETD calibration and the LLC cost table worked on the two-LLC guest.
 
+---
+
+## 13. Gen 7 Changes
+
+Gen 7 started from traces of Gen 6 (`sched_switch` in a VM) rather than from another feature comparison. With compilers saturating the CPUs, the game's main thread spent 54–60% of its time runnable but not running, and was preempted 300–440 times a second. In Gen 7 it waits about 6% of the time.
+
+| Change | Reason |
+| :--- | :--- |
+| Producer signal (`wake_us`) holds a CPU-limited main thread at T2 | Once delayed, the main thread finishes last, never blocks, and its burst grows without limit: every sample of it under load was T3, the same tier as the compilers it competed with |
+| Urgent wakeups are inserted into the victim's local queue instead of kicking a CPU and hoping it picks them up | Another CPU often took the task first; the kicked CPU kept its claim for up to 1ms, so the next kick hit the game thread although a compiler was running elsewhere in 98% of cases |
+| A displaced T0–T2 task resumes on the same CPU | A 12µs input wakeup sent the main thread to the back of the shared queue, for 1.2ms on average |
+| Only short interrupt-woken tasks and T0 displace T2/T1, and producers go last | Job workers preempted the main thread that had just woken them. Letting audio displace any thread fixed its latency but cost 24% of the 1% low, because it often took the main thread's CPU |
+| `SCX_WAKE_SYNC` honoured only from T0 wakers | The kernel places a SYNC wakee on the waker's local queue even while other CPUs are idle. A message to the compositor from a running game thread waited out that thread's burst |
+| `SCX_ENQ_IMMED` on local inserts (7.1+), with an idle CPU used for bounced tasks | A task whose CPU was taken by an RT thread (PipeWire) stayed stuck there; an urgent one now stays urgent when it bounces |
+| Interrupt detection follows the 7.3 `preempt_count` layout | 7.3 moved the hardirq bits from 16–19 to 24–27, which turned the IRQ-wake boost off again |
+| Loader blocks SIGINT/SIGTERM before attaching | The splash runs for about 4 seconds after attach; a stop request in that time could be lost |
+
+Built, measured and dropped: T2 preempting T3 CPUs, sending every re-queued task to an idle CPU, and raising a task's tier from its unfinished burst. Removing the three together raised light-load frame rate by 14% and its 1% low by 19%.
+
+### Validation
+
+QEMU/KVM guest on the host's 7.3.10 kernel, 6 vCPUs pinned to 3 cores and booted with `idle=poll` so that waking a halted vCPU is not counted as scheduling delay. All schedulers run alternately inside one boot, each in every position of the order, 4 rounds of 2 seconds per cell. The workload is a synthetic game loop doing fixed amounts of work: main thread, 3 job workers, render thread, compositor over a unix socket, audio and input timers, and an RT audio thread. "Compilers" are 6 single-threaded processes that respawn continuously. Percentages are against Gen 6; bold means the 95% confidence interval excludes zero.
+
+| Scenario | Metric | Gen 6 | Gen 7 | EEVDF | scx_lavd `--performance` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Uncapped, compilers | Average fps | 36.6 | 75.3 (**+105%**) | 30.7 | 49.0 |
+| | 1% low fps | 23.2 | 55.0 (**+137%**) | 18.1 | 29.1 |
+| 60 fps cap, compilers | Average fps | 37.0 | 59.1 (**+75%**) | 25.7 | 45.0 |
+| | 1% low fps | 24.2 | 42.0 (**+83%**) | 16.0 | 29.3 |
+| Uncapped, desktop load | Average fps | 103.7 | 109.0 (**+6%**) | 101.7 | 111.5 |
+| | 1% low fps | 57.9 | 64.2 (+15%) | 59.2 | 68.0 |
+| | Compositor message p99 | 18.4ms | 0.50ms (**−97%**) | 0.30ms | 1.28ms |
+| Uncapped, no background | Average fps | 111.2 | 116.1 (**+5%**) | 119.1 | 104.9 |
+| | 1% low fps | 70.0 | 77.6 (**+13%**) | 78.5 | 66.1 |
+| | Compositor message p99 | 3.5ms | 0.13ms (**−96%**) | 0.08ms | 0.50ms |
+
+Audio-thread wakeup delay, measured separately over 8-second windows (about 1500 wakeups each, 2 rounds):
+
+| Scenario | Percentile | Gen 6 | Gen 7 |
+| :--- | :--- | :--- | :--- |
+| Compilers | p90 / p95 / p99 | 245 / 388 / 883 µs | 131 / 236 / 826 µs |
+| Desktop load | p90 / p95 / p99 | 99 / 133 / 588 µs | 103 / 142 / 453 µs |
+
+The cost is background throughput: compilers get 39% less CPU work done while an uncapped game runs, 25% less with a 60 fps cap. Compositor message p99 with a 60 fps cap and compilers rose from 0.2ms to 0.6ms. The gain under contention is much larger than without it: with CPUs to spare, EEVDF is about as fast as Gen 7, and scx_lavd is slightly faster under desktop load. None of this has been measured in a real game.

@@ -763,6 +763,15 @@ impl<'a> Scheduler<'a> {
     }
 
     fn run(&mut self, shutdown: Arc<AtomicBool>) -> Result<()> {
+        // Block before attaching: the splash below runs for seconds, and a stop
+        // request arriving meanwhile must stay pending for the signalfd.
+        let mut mask = SigSet::empty();
+        mask.add(Signal::SIGINT);
+        mask.add(Signal::SIGTERM);
+        if !self.args.verbose {
+            mask.thread_block().context("Failed to block signals")?;
+        }
+
         let _link = self
             .skel
             .maps
@@ -794,11 +803,6 @@ impl<'a> Scheduler<'a> {
                 self.topology.clone(),
             )?;
         } else {
-            let mut mask = SigSet::empty();
-            mask.add(Signal::SIGINT);
-            mask.add(Signal::SIGTERM);
-            mask.thread_block().context("Failed to block signals")?;
-
             let sfd = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK)
                 .context("Failed to create signalfd")?;
 
